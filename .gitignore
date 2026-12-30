@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+.env.local
+!.env.example
+# AI Studio temporary files
+.aistudio/
+
+# Runtime user data
+data/store.json
+data/uploads/
+data/pages/

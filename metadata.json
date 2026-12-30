@@ -1,0 +1,6 @@
+{
+  "name": "FolioIQ",
+  "description": "An AI-powered PDF Knowledge Hub for students to upload, index, search, extract important questions, and study directly from their personal PDF library.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
