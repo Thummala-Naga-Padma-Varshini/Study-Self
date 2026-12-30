@@ -34,6 +34,7 @@ import {
   summarizeWithGemini,
 } from './server/geminiService.ts';
 import { aiRateLimiter } from './server/rateLimit.ts';
+import { connectDB } from './server/db.ts';
 import {
   computeSha256,
   findChapterForPage,
@@ -1945,6 +1946,7 @@ app.post('/api/recent/clear', requireAdmin, (_req, res) => {
 });
 
 async function startServer() {
+   await connectDB();
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
