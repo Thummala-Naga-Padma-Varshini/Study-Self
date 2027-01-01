@@ -21,6 +21,7 @@ import type {
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+export const TEMP_UPLOADS_DIR = path.join(UPLOADS_DIR, 'tmp');
 export const PAGES_DIR = path.join(DATA_DIR, 'pages');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 
@@ -126,7 +127,7 @@ function createDefaultFolders(): FolderItem[] {
 export const DEFAULT_SETTINGS: AppSettings = {
   studentName: '',
   targetExam: '',
-  storageLimitMb: 500,
+  storageLimitMb: 2000,
   autoIndexOnUpload: true,
   defaultReaderMode: 'smart',
   defaultZoom: 1.15,
@@ -135,6 +136,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 function ensureDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  fs.mkdirSync(TEMP_UPLOADS_DIR, { recursive: true });
   fs.mkdirSync(PAGES_DIR, { recursive: true });
 }
 
@@ -558,7 +560,7 @@ export function computeStats(store: PersistedStore): DashboardStats {
     totalPages: store.documents.reduce((sum, d) => sum + (d.pageCount || 0), 0),
     totalWords: store.documents.reduce((sum, d) => sum + (d.totalWords || 0), 0),
     storageUsedBytes,
-    storageLimitBytes: Math.max(50, store.settings.storageLimitMb || 500) * 1024 * 1024,
+    storageLimitBytes: Math.max(50, store.settings.storageLimitMb || 2000) * 1024 * 1024,
     totalBookmarks: store.bookmarks.length,
     totalQuestions: store.questions.length,
     totalFolders: store.folders.length,

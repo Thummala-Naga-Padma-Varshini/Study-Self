@@ -45,6 +45,7 @@ import {
 import {
   computeSm2Review,
   computeStats,
+  TEMP_UPLOADS_DIR,
   deletePdfArtifacts,
   getPdfFilePath,
   isValidId,
@@ -67,6 +68,7 @@ import {
   recordLoginFailure,
   requireAdmin,
   revokeSessionFromRequest,
+  saveAdminCredentials,
   setSessionCookie,
   verifyAdminCredentials,
 } from './server/auth.ts';
@@ -79,10 +81,17 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '4mb' }));
 
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      cb(null, TEMP_UPLOADS_DIR);
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `${newId('tmp')}.pdf`);
+    },
+  }),
   limits: {
-    fileSize: 50 * 1024 * 1024, // 50 MB per PDF
-    files: 20,
+    fileSize: 50 * 1024 * 1024,
+    files: 30,
   },
   fileFilter: (_req, file, cb) => {
     const extOk = file.originalname.toLowerCase().endsWith('.pdf');
@@ -102,7 +111,14 @@ function sanitizeDownloadName(name: string): string {
   return base.toLowerCase().endsWith('.pdf') ? base : `${base}.pdf`;
 }
 
-// --- Health Check (safe readiness probe; never exposes secrets) ---
+function parseDepth(raw: unknown): ExplanationDepth {
+  if (raw === 'eli5' || raw === 'deep' || raw === 'exam') {
+    return raw;
+  }
+  return 'exam';
+}
+
+// --- Health Check ---
 app.get('/api/health', (_req, res) => {
   const store = loadStore();
   const hasGeminiKey = Boolean(
@@ -118,74 +134,98 @@ app.get('/api/health', (_req, res) => {
 });
 
 // --- Auth & RBAC ---
-app.get('/api/auth/me', (req, res) => {
-  res.json(getAuthState(req));
+app.get('/api/auth/me', async (req, res, next) => {
+  try {
+    res.json(await getAuthState(req));
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.post('/api/auth/setup', (req, res) => {
-  if (!isAdminSetupNeeded()) {
-    res.status(403).json({
-      error: 'Admin account is already configured. Please sign in instead.',
-    });
-    return;
-  }
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    res.status(400).json({ error: 'Please enter a valid admin email address.' });
-    return;
-  }
-  if (password.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    return;
-  }
-  const store = loadStore();
-  store.adminAuth = {
-    email,
-    passwordHash: hashPassword(password),
-    claimedAt: new Date().toISOString(),
-  };
-  saveStore(store);
+app.post('/api/auth/setup', async (req, res, next) => {
+  try {
+    if (!(await isAdminSetupNeeded())) {
+      res.status(403).json({
+        error: 'Admin account is already configured. Please sign in instead.',
+      });
+      return;
+    }
 
-  const token = createAdminSession(email);
-  setSessionCookie(req, res, token);
-  res.status(201).json(getAuthState(req));
+    const email =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase()
+        : '';
+    const password =
+      typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid admin email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const saved = await saveAdminCredentials(email, hashPassword(password));
+    if (!saved) {
+      res.status(403).json({
+        error: 'Admin account is already configured. Please sign in instead.',
+      });
+      return;
+    }
+
+    const token = await createAdminSession(email);
+    setSessionCookie(req, res, token);
+    res.status(201).json(await getAuthState(req));
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-  const rate = checkLoginRateLimit(clientIp);
-  if (!rate.allowed) {
-    res.status(429).json({
-      error: `Too many sign-in attempts. Please wait ${rate.retryAfterSec}s and try again.`,
-    });
-    return;
-  }
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = checkLoginRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many sign-in attempts. Please wait ${rate.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
 
-  const email = typeof req.body?.email === 'string' ? req.body.email : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!password) {
-    res.status(400).json({ error: 'Password or passcode is required.' });
-    return;
-  }
+    const email = typeof req.body?.email === 'string' ? req.body.email : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      res.status(400).json({ error: 'Password or passcode is required.' });
+      return;
+    }
 
-  const result = verifyAdminCredentials(email, password);
-  if (!result.ok) {
-    recordLoginFailure(clientIp);
-    res.status(401).json({ error: 'Invalid admin credentials.' });
-    return;
-  }
+    const result = await verifyAdminCredentials(email, password);
+    if (!result.ok) {
+      recordLoginFailure(clientIp);
+      res.status(401).json({ error: 'Invalid admin credentials.' });
+      return;
+    }
 
-  clearLoginFailures(clientIp);
-  const token = createAdminSession(result.email);
-  setSessionCookie(req, res, token);
-  res.json(getAuthState(req));
+    clearLoginFailures(clientIp);
+
+    const token = await createAdminSession(result.email);
+    setSessionCookie(req, res, token);
+    res.json(await getAuthState(req));
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  revokeSessionFromRequest(req);
-  clearSessionCookie(req, res);
-  res.json(getAuthState(req));
+app.post('/api/auth/logout', async (req, res, next) => {
+  try {
+    await revokeSessionFromRequest(req);
+    clearSessionCookie(req, res);
+    res.json(await getAuthState(req));
+  } catch (error) {
+    next(error);
+  }
 });
 
 // --- Bootstrap ---
@@ -197,21 +237,38 @@ app.get('/api/bootstrap', (_req, res) => {
   });
 });
 
-// --- Document Upload (multi-file + duplicate detection) ---
+// --- Document Upload ---
 app.post('/api/documents/upload', requireAdmin, (req, res) => {
-  upload.array('files', 20)(req, res, (uploadErr) => {
+  upload.array('files', 30)(req, res, (uploadErr) => {
+    const files = (req.files as Express.Multer.File[]) || [];
+
     if (uploadErr) {
-      res.status(400).json({ error: uploadErr.message || 'Upload failed.' });
+      for (const file of files) {
+        try {
+          fs.unlinkSync(file.path);
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+
+      const uploadErrCode = (uploadErr as NodeJS.ErrnoException).code;
+      const status = uploadErrCode === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      res.status(status).json({
+        error:
+          uploadErrCode === 'LIMIT_FILE_SIZE'
+            ? 'A PDF exceeds the 50 MB per-file upload limit.'
+            : uploadErr.message || 'Upload failed.',
+      });
       return;
     }
 
-    const files = (req.files as Express.Multer.File[]) || [];
     if (files.length === 0) {
       res.status(400).json({ error: 'No PDF files were provided.' });
       return;
     }
 
-    const folderIdRaw = typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
+    const folderIdRaw =
+      typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
     const allowDuplicate = req.body?.allowDuplicate === 'true';
 
     const store = loadStore();
@@ -219,6 +276,10 @@ app.post('/api/documents/upload', requireAdmin, (req, res) => {
       folderIdRaw && store.folders.some((f) => f.id === folderIdRaw)
         ? folderIdRaw
         : null;
+
+    const currentStats = computeStats(store);
+    let projectedBytes = currentStats.storageUsedBytes;
+    const limitBytes = currentStats.storageLimitBytes;
 
     const uploaded: PdfDocumentMeta[] = [];
     const duplicates: Array<{
@@ -228,69 +289,99 @@ app.post('/api/documents/upload', requireAdmin, (req, res) => {
     }> = [];
     const rejected: Array<{ filename: string; reason: string }> = [];
 
+    let quotaRejected = false;
+
     for (const file of files) {
-      if (!isPdfMagicBytes(file.buffer)) {
+      try {
+        const buffer = fs.readFileSync(file.path);
+
+        if (!isPdfMagicBytes(buffer)) {
+          rejected.push({
+            filename: file.originalname,
+            reason: 'File header is not a valid PDF document.',
+          });
+          continue;
+        }
+
+        const hash = computeSha256(buffer);
+        const existing = store.documents.find((doc) => doc.sha256Hash === hash);
+
+        if (existing && !allowDuplicate) {
+          duplicates.push({
+            filename: file.originalname,
+            sizeBytes: file.size,
+            existingDoc: existing,
+          });
+          continue;
+        }
+
+        if (projectedBytes + file.size > limitBytes) {
+          quotaRejected = true;
+          rejected.push({
+            filename: file.originalname,
+            reason:
+              'Storage quota exceeded. Increase Storage Limit in Settings or delete unused PDFs.',
+          });
+          continue;
+        }
+
+        const id = newId('doc');
+        savePdfFile(id, buffer);
+        projectedBytes += file.size;
+
+        const cleanTitle = file.originalname
+          .replace(/\.pdf$/i, '')
+          .replace(/[_-]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        const meta: PdfDocumentMeta = {
+          id,
+          filename: file.originalname,
+          displayTitle: cleanTitle || file.originalname,
+          sizeBytes: file.size,
+          sha256Hash: hash,
+          uploadedAt: new Date().toISOString(),
+          lastViewedAt: null,
+          folderId,
+          status: 'uploaded',
+          pageCount: 0,
+          subject: 'Pending Analysis',
+          topics: [],
+          keywords: [],
+          chapters: [],
+          summary: '',
+          totalWords: 0,
+          viewCount: 0,
+        };
+
+        store.documents.unshift(meta);
+        uploaded.push(meta);
+      } catch {
         rejected.push({
           filename: file.originalname,
-          reason: 'File header is not a valid PDF document.',
+          reason: 'The uploaded file could not be read or saved.',
         });
-        continue;
+      } finally {
+        try {
+          fs.unlinkSync(file.path);
+        } catch {
+          // Ignore cleanup errors.
+        }
       }
-
-      const hash = computeSha256(file.buffer);
-      const existing = store.documents.find((d) => d.sha256Hash === hash);
-      if (existing && !allowDuplicate) {
-        duplicates.push({
-          filename: file.originalname,
-          sizeBytes: file.size,
-          existingDoc: existing,
-        });
-        continue;
-      }
-
-      const id = newId('doc');
-      savePdfFile(id, file.buffer);
-
-      const cleanTitle = file.originalname
-        .replace(/\.pdf$/i, '')
-        .replace(/[_-]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-      const meta: PdfDocumentMeta = {
-        id,
-        filename: file.originalname,
-        displayTitle: cleanTitle || file.originalname,
-        sizeBytes: file.size,
-        sha256Hash: hash,
-        uploadedAt: new Date().toISOString(),
-        lastViewedAt: null,
-        folderId,
-        status: store.settings.autoIndexOnUpload ? 'uploaded' : 'uploaded',
-        pageCount: 0,
-        subject: 'Pending Analysis',
-        topics: [],
-        keywords: [],
-        chapters: [],
-        summary: '',
-        totalWords: 0,
-        viewCount: 0,
-      };
-
-      store.documents.unshift(meta);
-      uploaded.push(meta);
     }
 
     saveStore(store);
 
-    // Kick off async processing pipeline for each uploaded file
     if (store.settings.autoIndexOnUpload) {
       for (const doc of uploaded) {
         void processDocumentPipeline(doc.id);
       }
     }
 
-    res.status(201).json({
+    const status = uploaded.length === 0 && quotaRejected ? 413 : 201;
+
+    res.status(status).json({
       uploaded,
       duplicates,
       rejected,
@@ -382,7 +473,7 @@ app.get('/api/documents/:id/file', (req, res) => {
 
 // --- Update / Rename / Move / Mark Viewed ---
 app.patch('/api/documents/:id', (req, res) => {
-  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
   const hasAdminField =
     body.displayTitle !== undefined ||
     Object.prototype.hasOwnProperty.call(body, 'folderId') ||
@@ -402,68 +493,71 @@ app.patch('/api/documents/:id', (req, res) => {
       return;
     }
 
-  if (typeof req.body?.displayTitle === 'string' && req.body.displayTitle.trim()) {
-    doc.displayTitle = req.body.displayTitle.trim().slice(0, 200);
-    // Sync display title in bookmarks, questions, flashcards, and annotations
-    for (const bm of store.bookmarks) {
-      if (bm.docId === id) bm.docTitle = doc.displayTitle;
-    }
-    for (const q of store.questions) {
-      if (q.sourceDocId === id) q.sourceDocTitle = doc.displayTitle;
-    }
-    for (const fc of store.flashcards) {
-      if (fc.sourceDocId === id) fc.sourceDocTitle = doc.displayTitle;
-    }
-    for (const ann of store.annotations) {
-      if (ann.docId === id) ann.docTitle = doc.displayTitle;
-    }
-  }
-  if ('folderId' in (req.body || {})) {
-    const fId = req.body.folderId;
-    doc.folderId =
-      typeof fId === 'string' && store.folders.some((f) => f.id === fId)
-        ? fId
-        : null;
-  }
-  if (typeof req.body?.subject === 'string' && req.body.subject.trim()) {
-    doc.subject = req.body.subject.trim().slice(0, 100);
-  }
-  if (Array.isArray(req.body?.topics)) {
-    doc.topics = req.body.topics
-      .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
-      .map((t: string) => t.trim().slice(0, 80))
-      .slice(0, 20);
-  }
-  if (req.body?.markViewed === true) {
-    doc.lastViewedAt = new Date().toISOString();
-    doc.viewCount = (doc.viewCount || 0) + 1;
-  }
-  if (typeof req.body?.lastReadPage === 'number' && Number.isInteger(req.body.lastReadPage)) {
-    const maxP = Math.max(1, doc.pageCount || 9999);
-    const clamped = Math.max(1, Math.min(maxP, req.body.lastReadPage));
-    doc.lastReadPage = clamped;
-    const prevRead = Array.isArray(doc.readPages) ? doc.readPages : [];
-    if (!prevRead.includes(clamped)) {
-      doc.readPages = [...prevRead, clamped].sort((a, b) => a - b).slice(0, 1000);
-    }
-  }
-  if (typeof req.body?.markReadPage === 'number' && Number.isInteger(req.body.markReadPage)) {
-    const maxP = Math.max(1, doc.pageCount || 9999);
-    const clamped = Math.max(1, Math.min(maxP, req.body.markReadPage));
-    const prevRead = Array.isArray(doc.readPages) ? doc.readPages : [];
-    if (!prevRead.includes(clamped)) {
-      doc.readPages = [...prevRead, clamped].sort((a, b) => a - b).slice(0, 1000);
-    }
-  }
-  if (req.body?.chapterProgress && typeof req.body.chapterProgress === 'object' && !Array.isArray(req.body.chapterProgress)) {
-    const nextProgress: Record<string, number> = { ...(doc.chapterProgress || {}) };
-    for (const [k, v] of Object.entries(req.body.chapterProgress)) {
-      if (typeof k === 'string' && k.trim() && typeof v === 'number' && Number.isFinite(v)) {
-        nextProgress[k.trim().slice(0, 120)] = Math.max(0, Math.min(100, Math.round(v)));
+    if (typeof req.body?.displayTitle === 'string' && req.body.displayTitle.trim()) {
+      doc.displayTitle = req.body.displayTitle.trim().slice(0, 200);
+      for (const bm of store.bookmarks) {
+        if (bm.docId === id) bm.docTitle = doc.displayTitle;
+      }
+      for (const q of store.questions) {
+        if (q.sourceDocId === id) q.sourceDocTitle = doc.displayTitle;
+      }
+      for (const fc of store.flashcards) {
+        if (fc.sourceDocId === id) fc.sourceDocTitle = doc.displayTitle;
+      }
+      for (const ann of store.annotations) {
+        if (ann.docId === id) ann.docTitle = doc.displayTitle;
       }
     }
-    doc.chapterProgress = nextProgress;
-  }
+    if ('folderId' in (req.body || {})) {
+      const fId = req.body.folderId;
+      doc.folderId =
+        typeof fId === 'string' && store.folders.some((f) => f.id === fId)
+          ? fId
+          : null;
+    }
+    if (typeof req.body?.subject === 'string' && req.body.subject.trim()) {
+      doc.subject = req.body.subject.trim().slice(0, 100);
+    }
+    if (Array.isArray(req.body?.topics)) {
+      doc.topics = req.body.topics
+        .filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t: string) => t.trim().slice(0, 80))
+        .slice(0, 20);
+    }
+    if (req.body?.markViewed === true) {
+      doc.lastViewedAt = new Date().toISOString();
+      doc.viewCount = (doc.viewCount || 0) + 1;
+    }
+    if (typeof req.body?.lastReadPage === 'number' && Number.isInteger(req.body.lastReadPage)) {
+      const maxP = Math.max(1, doc.pageCount || 9999);
+      const clamped = Math.max(1, Math.min(maxP, req.body.lastReadPage));
+      doc.lastReadPage = clamped;
+      const prevRead = Array.isArray(doc.readPages) ? doc.readPages : [];
+      if (!prevRead.includes(clamped)) {
+        doc.readPages = [...prevRead, clamped].sort((a, b) => a - b).slice(0, 1000);
+      }
+    }
+    if (typeof req.body?.markReadPage === 'number' && Number.isInteger(req.body.markReadPage)) {
+      const maxP = Math.max(1, doc.pageCount || 9999);
+      const clamped = Math.max(1, Math.min(maxP, req.body.markReadPage));
+      const prevRead = Array.isArray(doc.readPages) ? doc.readPages : [];
+      if (!prevRead.includes(clamped)) {
+        doc.readPages = [...prevRead, clamped].sort((a, b) => a - b).slice(0, 1000);
+      }
+    }
+    if (
+      req.body?.chapterProgress &&
+      typeof req.body.chapterProgress === 'object' &&
+      !Array.isArray(req.body.chapterProgress)
+    ) {
+      const nextProgress: Record<string, number> = { ...(doc.chapterProgress || {}) };
+      for (const [k, v] of Object.entries(req.body.chapterProgress)) {
+        if (typeof k === 'string' && k.trim() && typeof v === 'number' && Number.isFinite(v)) {
+          nextProgress[k.trim().slice(0, 120)] = Math.max(0, Math.min(100, Math.round(v)));
+        }
+      }
+      doc.chapterProgress = nextProgress;
+    }
 
     saveStore(store);
     res.json({ document: doc, stats: computeStats(store) });
@@ -714,7 +808,6 @@ app.post('/api/search', aiRateLimiter, async (req, res) => {
       }
     } catch (err) {
       aiError = err instanceof Error ? err.message : String(err);
-      // Still return exact lexical matches cleanly, clearly indicating fallback mode
       const maxScore = Math.max(...candidates.map((c) => c.lexicalScore), 1);
       results = candidates.slice(0, 12).map((c) => ({
         docId: c.docId,
@@ -736,7 +829,6 @@ app.post('/api/search', aiRateLimiter, async (req, res) => {
     }
   }
 
-  // Record search history for dynamic "Most Searched Topics"
   const topTopics = Array.from(
     new Set(results.slice(0, 4).map((r) => r.topic).filter(Boolean))
   );
@@ -778,7 +870,16 @@ function collectScopedExcerpts(params: {
   pageEnd?: number;
   customQuery?: string;
 }): { excerpts: ScopedExcerpt[]; scopeDescription: string } {
-  const { targetDocs, scope, chapter = '', subject = '', topic = '', pageStart, pageEnd, customQuery = '' } = params;
+  const {
+    targetDocs,
+    scope,
+    chapter = '',
+    subject = '',
+    topic = '',
+    pageStart,
+    pageEnd,
+    customQuery = '',
+  } = params;
   const excerpts: ScopedExcerpt[] = [];
   let scopeDescription = 'Entire selected PDF(s)';
 
@@ -859,11 +960,23 @@ function collectScopedExcerpts(params: {
         });
       }
     } else {
-      for (const doc of targetDocs.slice(0, 5)) {
-        const pages = loadDocumentPages(doc.id).filter((p) => p.wordCount > 15);
-        const step = Math.max(1, Math.floor(pages.length / 10));
-        for (let i = 0; i < pages.length && excerpts.length < 16; i += step) {
-          const p = pages[i];
+      const sampledDocs = targetDocs.slice(0, 30);
+      const maxExcerpts = 30;
+
+      const pagesByDoc = sampledDocs.map((doc) => ({
+        doc,
+        pages: loadDocumentPages(doc.id).filter((p) => p.wordCount > 15),
+      }));
+
+      for (let pageIndex = 0; excerpts.length < maxExcerpts; pageIndex++) {
+        let addedInThisRound = false;
+
+        for (const { doc, pages } of pagesByDoc) {
+          if (excerpts.length >= maxExcerpts) break;
+          if (pageIndex >= pages.length) continue;
+
+          const p = pages[pageIndex];
+
           excerpts.push({
             docId: doc.id,
             docTitle: doc.displayTitle,
@@ -872,7 +985,11 @@ function collectScopedExcerpts(params: {
             pageNumber: p.pageNumber,
             text: p.text,
           });
+
+          addedInThisRound = true;
         }
+
+        if (!addedInThisRound) break;
       }
     }
   }
@@ -1046,16 +1163,23 @@ app.post('/api/flashcards', (req, res) => {
     const sourceDocId = typeof raw?.sourceDocId === 'string' ? raw.sourceDocId : '';
     const pageNumber = Number(raw?.pageNumber);
 
-    if (!front || !back || !isValidId(sourceDocId) || !Number.isInteger(pageNumber) || pageNumber < 1) {
+    if (
+      !front ||
+      !back ||
+      !isValidId(sourceDocId) ||
+      !Number.isInteger(pageNumber) ||
+      pageNumber < 1
+    ) {
       continue;
     }
 
     const doc = docMap.get(sourceDocId);
     const sourceDocTitle =
       doc?.displayTitle ||
-      (typeof raw?.sourceDocTitle === 'string' ? raw.sourceDocTitle.trim().slice(0, 200) : 'Document');
+      (typeof raw?.sourceDocTitle === 'string'
+        ? raw.sourceDocTitle.trim().slice(0, 200)
+        : 'Document');
 
-    // Avoid exact duplicate front+doc cards
     const dup = store.flashcards.find(
       (fc) =>
         fc.sourceDocId === sourceDocId &&
@@ -1412,14 +1536,20 @@ app.post('/api/quizzes/attempts', (req, res) => {
   const answers = Array.isArray(body.answers) ? body.answers.slice(0, 100) : [];
   const totalPoints = Math.max(0, Number(body.totalPoints) || answers.length);
   const score = Math.max(0, Math.min(totalPoints || 999, Number(body.score) || 0));
-  const timeSpentSeconds = Math.max(0, Math.min(86400, Math.round(Number(body.timeSpentSeconds) || 0)));
+  const timeSpentSeconds = Math.max(
+    0,
+    Math.min(86400, Math.round(Number(body.timeSpentSeconds) || 0))
+  );
 
   const attempt: QuizAttempt = {
     id: newId('qa'),
     title,
     mode,
     docIds,
-    topic: typeof body.topic === 'string' && body.topic.trim() ? body.topic.trim().slice(0, 100) : undefined,
+    topic:
+      typeof body.topic === 'string' && body.topic.trim()
+        ? body.topic.trim().slice(0, 100)
+        : undefined,
     questionCount: Math.max(answers.length, Number(body.questionCount) || 0),
     score: Number(score.toFixed(2)),
     totalPoints: Number(totalPoints.toFixed(2)),
@@ -1427,8 +1557,12 @@ app.post('/api/quizzes/attempts', (req, res) => {
     answers: answers.map((a: Record<string, unknown>) => ({
       questionId: typeof a?.questionId === 'string' ? a.questionId.slice(0, 80) : newId('qq'),
       topic: typeof a?.topic === 'string' ? a.topic.slice(0, 100) : undefined,
-      sourceDocId: typeof a?.sourceDocId === 'string' && isValidId(a.sourceDocId) ? a.sourceDocId : undefined,
-      sourceDocTitle: typeof a?.sourceDocTitle === 'string' ? a.sourceDocTitle.slice(0, 200) : undefined,
+      sourceDocId:
+        typeof a?.sourceDocId === 'string' && isValidId(a.sourceDocId)
+          ? a.sourceDocId
+          : undefined,
+      sourceDocTitle:
+        typeof a?.sourceDocTitle === 'string' ? a.sourceDocTitle.slice(0, 200) : undefined,
       pageNumber: Number.isInteger(a?.pageNumber) ? Number(a.pageNumber) : undefined,
       userAnswer:
         typeof a?.userAnswer === 'number' || typeof a?.userAnswer === 'string'
@@ -1471,13 +1605,16 @@ app.get('/api/annotations', (req, res) => {
 app.post('/api/annotations', (req, res) => {
   const docId = typeof req.body?.docId === 'string' ? req.body.docId : '';
   const pageNumber = Number(req.body?.pageNumber);
-  const quote = typeof req.body?.quote === 'string' ? req.body.quote.trim().slice(0, 1800) : '';
+  const quote =
+    typeof req.body?.quote === 'string' ? req.body.quote.trim().slice(0, 1800) : '';
   const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 1200) : '';
   const colorRaw = req.body?.color as AnnotationColor;
   const color: AnnotationColor = VALID_COLORS.has(colorRaw) ? colorRaw : 'sage';
 
   if (!isValidId(docId) || !Number.isInteger(pageNumber) || pageNumber < 1 || !quote) {
-    res.status(400).json({ error: 'Valid docId, pageNumber, and highlighted quote are required.' });
+    res
+      .status(400)
+      .json({ error: 'Valid docId, pageNumber, and highlighted quote are required.' });
     return;
   }
 
@@ -1542,7 +1679,6 @@ app.delete('/api/annotations/:id', (req, res) => {
   res.json({ deleted: id });
 });
 
-// --- Study Sessions (Focus Timer & Streaks) ---
 // --- AI Topic / Chapter / Document Summarizer ---
 app.post('/api/summarize', aiRateLimiter, async (req, res) => {
   const {
@@ -1553,7 +1689,7 @@ app.post('/api/summarize', aiRateLimiter, async (req, res) => {
     topic = '',
     pageStart,
     pageEnd,
-    depth = 'exam-ready',
+    depth = 'exam',
     focusPrompt = '',
   } = req.body || {};
 
@@ -1603,8 +1739,7 @@ app.post('/api/summarize', aiRateLimiter, async (req, res) => {
     return;
   }
 
-  const safeDepth: ExplanationDepth =
-    depth === 'simple' || depth === 'deep-dive' ? depth : 'exam-ready';
+  const safeDepth: ExplanationDepth = parseDepth(depth);
 
   try {
     const summary = await summarizeWithGemini({
@@ -1666,7 +1801,11 @@ app.post('/api/topics/analyze', aiRateLimiter, async (req, res) => {
   });
 
   if (excerpts.length === 0) {
-    res.json({ scope: scopeDescription, topics: [], message: 'No matching text found in selected scope.' });
+    res.json({
+      scope: scopeDescription,
+      topics: [],
+      message: 'No matching text found in selected scope.',
+    });
     return;
   }
 
@@ -1684,6 +1823,7 @@ app.post('/api/topics/analyze', aiRateLimiter, async (req, res) => {
   }
 });
 
+// --- Study Sessions (Focus Timer & Streaks) ---
 app.get('/api/study-sessions', (_req, res) => {
   const store = loadStore();
   res.json({ studySessions: store.studySessions, stats: computeStats(store) });
@@ -1710,7 +1850,8 @@ app.post('/api/study-sessions', (req, res) => {
     docId,
     topic,
     completedAt:
-      typeof req.body?.completedAt === 'string' && !Number.isNaN(Date.parse(req.body.completedAt))
+      typeof req.body?.completedAt === 'string' &&
+      !Number.isNaN(Date.parse(req.body.completedAt))
         ? new Date(req.body.completedAt).toISOString()
         : new Date().toISOString(),
   };
@@ -1731,8 +1872,7 @@ app.post('/api/chat', aiRateLimiter, async (req, res) => {
     ? req.body.docIds.filter((id: unknown): id is string => isValidId(id))
     : [];
   const mode: TutorMode = req.body?.mode === 'socratic' ? 'socratic' : 'direct';
-  const depth: ExplanationDepth =
-    req.body?.depth === 'eli5' || req.body?.depth === 'deep' ? req.body.depth : 'exam';
+  const depth: ExplanationDepth = parseDepth(req.body?.depth);
 
   if (!message) {
     res.status(400).json({ error: 'Message cannot be empty.' });
@@ -1778,8 +1918,9 @@ app.post('/api/chat', aiRateLimiter, async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  // For comparison prompts or multi-doc queries, ensure each selected doc contributes excerpts
-  const isCompare = /\b(compare|difference|differences|versus|vs\b|contrast)\b/i.test(message);
+  const isCompare = /\b(compare|difference|differences|versus|vs|contrast)\b/i.test(
+    message
+  );
   let retrievedExcerpts: Array<{
     docId: string;
     docTitle: string;
@@ -1868,7 +2009,7 @@ app.delete('/api/search-history', requireAdmin, (_req, res) => {
 
 // --- Settings ---
 app.patch('/api/settings', (req, res) => {
-  const s = (req.body && typeof req.body === 'object') ? req.body : {};
+  const s = req.body && typeof req.body === 'object' ? req.body : {};
   const hasAdminField =
     s.storageLimitMb !== undefined || s.autoIndexOnUpload !== undefined;
 
@@ -1881,7 +2022,10 @@ app.patch('/api/settings', (req, res) => {
       store.settings.targetExam = s.targetExam.trim().slice(0, 80);
     }
     if (typeof s.storageLimitMb === 'number' && Number.isFinite(s.storageLimitMb)) {
-      store.settings.storageLimitMb = Math.max(50, Math.min(10000, Math.round(s.storageLimitMb)));
+      store.settings.storageLimitMb = Math.max(
+        50,
+        Math.min(20000, Math.round(s.storageLimitMb))
+      );
     }
     if (typeof s.autoIndexOnUpload === 'boolean') {
       store.settings.autoIndexOnUpload = s.autoIndexOnUpload;
@@ -1920,10 +2064,7 @@ app.get('/api/export/index', (_req, res) => {
     searchHistory: store.searchHistory,
   };
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader(
-    'Content-Disposition',
-    'attachment; filename="folioiq-study-index.json"'
-  );
+  res.setHeader('Content-Disposition', 'attachment; filename="folioiq-study-index.json"');
   res.send(JSON.stringify(payload, null, 2));
 });
 
@@ -1945,8 +2086,22 @@ app.post('/api/recent/clear', requireAdmin, (_req, res) => {
   res.json({ cleared: true });
 });
 
+// --- Global JSON Error Handler ---
+app.use(
+  (
+    err: Error,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    console.error('Unhandled API error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: err.message || 'Internal server error.' });
+  }
+);
+
 async function startServer() {
-   await connectDB();
+  await connectDB();
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

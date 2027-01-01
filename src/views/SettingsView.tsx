@@ -65,7 +65,7 @@ export function SettingsView({
         defaultZoom: Number(defaultZoom) || 1.15,
       };
       if (isAdmin) {
-        patch.storageLimitMb = Number(storageLimitMb) || 500;
+        patch.storageLimitMb = Number(storageLimitMb) || 2000;
         patch.autoIndexOnUpload = autoIndexOnUpload;
       }
       await onSaveSettings(patch);
@@ -317,7 +317,7 @@ export function SettingsView({
                 <input
                   type="number"
                   min={50}
-                  max={10000}
+                  max={20000}
                   step={50}
                   value={storageLimitMb}
                   onChange={(e) => setStorageLimitMb(Number(e.target.value))}

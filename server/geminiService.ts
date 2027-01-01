@@ -1110,11 +1110,11 @@ export async function summarizeWithGemini(params: {
     contextBlock += chunk;
   }
 
-  const depthInstruction: Record<string, string> = {
-    simple: 'Write in clear, beginner-friendly language (ELI5 style) with intuitive takeaways.',
-    'exam-ready': 'Write crisp, high-yield bullet points optimized for fast exam revision.',
-    'deep-dive': 'Provide thorough conceptual depth, relationships between ideas, and edge cases.',
-  };
+ const depthInstruction: Record<ExplanationDepth, string> = {
+  eli5: 'Write in clear, beginner-friendly language (ELI5 style) with intuitive takeaways.',
+  exam: 'Write crisp, high-yield bullet points optimized for fast exam revision.',
+  deep: 'Provide thorough conceptual depth, relationships between ideas, and edge cases.',
+};
 
   try {
     const interaction = await ai.interactions.create({
@@ -1126,7 +1126,7 @@ STRICT GROUNDING RULES:
 - Copy exact docId, docTitle, and pageNumber from the SOURCE headers.
 - If the excerpts do not contain relevant content, set foundInDocs to false.`,
       input: `Scope: ${params.scopeDescription}
-Style: ${depthInstruction[params.depth || 'exam-ready'] || depthInstruction['exam-ready']}
+Style: ${depthInstruction[params.depth || 'exam']}
 ${params.focusPrompt ? `Student focus: ${params.focusPrompt}` : ''}
 
 Source PDF excerpts:

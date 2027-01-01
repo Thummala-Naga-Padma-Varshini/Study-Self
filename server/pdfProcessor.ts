@@ -87,7 +87,7 @@ export async function extractPagesFromPdfBuffer(buffer: Buffer): Promise<{
   return { pageCount, pages };
 }
 
-export async function processDocumentPipeline(docId: string): Promise<void> {
+async function processDocumentPipelineNow(docId: string): Promise<void> {
   const updateDoc = (mutator: (d: PdfDocumentMeta) => void): PdfDocumentMeta | null => {
     const store = loadStore();
     const target = store.documents.find((d) => d.id === docId);
@@ -180,6 +180,51 @@ export async function processDocumentPipeline(docId: string): Promise<void> {
       d.statusError = message;
     });
   }
+}
+
+const MAX_CONCURRENT_INDEXING = 2;
+
+const indexingQueue: Array<{
+  docId: string;
+  resolve: () => void;
+}> = [];
+
+const queuedDocIds = new Set<string>();
+const activeDocIds = new Set<string>();
+
+let activeIndexingCount = 0;
+
+function runIndexingQueue(): void {
+  while (
+    activeIndexingCount < MAX_CONCURRENT_INDEXING &&
+    indexingQueue.length > 0
+  ) {
+    const job = indexingQueue.shift();
+    if (!job) break;
+
+    queuedDocIds.delete(job.docId);
+    activeDocIds.add(job.docId);
+    activeIndexingCount++;
+
+    void processDocumentPipelineNow(job.docId).finally(() => {
+      activeDocIds.delete(job.docId);
+      activeIndexingCount--;
+      job.resolve();
+      runIndexingQueue();
+    });
+  }
+}
+
+export function processDocumentPipeline(docId: string): Promise<void> {
+  if (queuedDocIds.has(docId) || activeDocIds.has(docId)) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    queuedDocIds.add(docId);
+    indexingQueue.push({ docId, resolve });
+    runIndexingQueue();
+  });
 }
 
 export function findChapterForPage(chapters: ChapterInfo[], pageNumber: number): string {
